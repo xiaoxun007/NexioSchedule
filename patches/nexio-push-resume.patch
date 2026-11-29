@@ -25,7 +25,7 @@ index 5ec3a69..54f9748 100644
          // 被其它子页盖住 / 退到后台时为 false，门控不触发。
          isRouteVisible = {
 diff --git a/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt b/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
-index f2f8308..0f593af 100644
+index f2f8308..05e676e 100644
 --- a/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
 +++ b/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
 @@ -14,6 +14,7 @@ import com.xiaomi.xms.wearable.message.MessageApi
@@ -122,7 +122,7 @@ index f2f8308..0f593af 100644
          }
          releasePushSlot()
          deliver(batchOnResult, ok, message)
-@@ -792,6 +830,363 @@ object WearableScheduleSync {
+@@ -792,6 +830,410 @@ object WearableScheduleSync {
          }.onFailure { NexioLog.w(TAG, "persist last batch dates fail: ${it.message}") }
      }
  
@@ -141,6 +141,8 @@ index f2f8308..0f593af 100644
 +    private const val KEY_RESUME_CONFIRMED = "resume_confirmed_up_to"
 +    private const val KEY_RESUME_DATES = "resume_completed_dates"
 +    private const val KEY_RESUME_NAME = "resume_schedule_name"
++    /** gh7.1：续推前置拉起后，等节点回连的最长时间（1.5s；拉起回调失败也照常续推）。 */
++    private const val RESUME_LAUNCH_WAIT_MS = 1_500L
 +    private const val KEY_RESUME_NODE = "resume_node_id"
 +
 +    /** 持久化的续传断点（内存与本地偏好同源；读不到返回 null）。 */
@@ -352,12 +354,18 @@ index f2f8308..0f593af 100644
 +            // 1) 复查节点：仍离线就提示，不反复弹重试、不破坏断点
 +            tryResolveNode()
 +            try { Thread.sleep(350L) } catch (_: InterruptedException) { }
-+            val id = nodeId ?: cachedNodeId
++            var id = nodeId ?: cachedNodeId
 +            if (id == null) {
 +                NexioLog.w(TAG, "resume skipped: node still offline")
++                lastLaunchState = "跳过：无在线节点"
 +                mainHandler.post { showToast("手环仍离线，请先唤醒手环", longDuration = true) }
 +                return@execute
 +            }
++            // 2) 续推前置拉起：先把手环端 App 唤到前台，再续推（拉起失败不阻断，手环可能已开着）
++            id = launchForResume(id)
++            // 3) 短等：轮询节点回连（最多 RESUME_LAUNCH_WAIT_MS），再走断点校验与续推
++            waitNodeOnlineForResume(RESUME_LAUNCH_WAIT_MS)
++            id = nodeId ?: id
 +            val record = readResumeBreakpoint()
 +            if (record == null) {
 +                resetOfflinePromptMemory()
@@ -429,6 +437,45 @@ index f2f8308..0f593af 100644
 +        }
 +    }
 +
++    /**
++     * gh7.1：续推前拉起手环端 App（首参 nodeId、路由 pages/index），成功/失败都写入诊断「拉起状态」。
++     * 30s 节流继续生效（窗口内跳过拉起但仍续推）；拉起失败不阻断续推。返回可继续使用的节点 id。
++     */
++    private fun launchForResume(fallbackId: String): String {
++        val api = nodeApi ?: run {
++            lastLaunchState = "跳过：节点 API 不可用"
++            return fallbackId
++        }
++        val now = System.currentTimeMillis()
++        if (now - lastLaunchAt < LAUNCH_THROTTLE_MS) {
++            lastLaunchState = "节流跳过（${LAUNCH_THROTTLE_MS / 1000}s 内已拉起）"
++            NexioLog.i(TAG, "resume launch throttled, continue resume")
++            return fallbackId
++        }
++        lastLaunchAt = now
++        api.launchWearApp(fallbackId, WATCH_ROUTE)
++            .addOnSuccessListener {
++                lastLaunchState = "成功（续传前拉起）"
++                NexioLog.i(TAG, "launchWearApp ok (resume): node=$fallbackId route=$WATCH_ROUTE")
++            }
++            .addOnFailureListener { e ->
++                // 拉起失败不阻断：手环可能已在前台/刚开机，交给后续节点校验决定
++                lastLaunchState = "失败：${e.message ?: "未知错误"}（续传继续）"
++                NexioLog.w(TAG, "launchWearApp fail (resume): ${e.message}")
++            }
++        return fallbackId
++    }
++
++    /** gh7.1：续推前短等节点回连（默认 1.5s），期间每 250ms 复查一次在线节点。 */
++    private fun waitNodeOnlineForResume(timeoutMs: Long) {
++        val deadline = System.currentTimeMillis() + timeoutMs
++        while (System.currentTimeMillis() < deadline) {
++            if (nodeId != null) return
++            tryResolveNode()
++            try { Thread.sleep(250L) } catch (_: InterruptedException) { return }
++        }
++    }
++
 +    /** 用户在提示条上点「取消」：丢弃断点与待确认态。未 init 时只清内存，不碰存储。 */
 +    fun cancelOfflinePrompt() {
 +        if (initialized.get()) clearResumeBreakpoint()
@@ -486,7 +533,7 @@ index f2f8308..0f593af 100644
      /** 统一记录一次发送失败到诊断快照并释放推送槽。 */
      private fun recordSendFailure(
          detail: String,
-@@ -815,6 +1210,9 @@ object WearableScheduleSync {
+@@ -815,6 +1257,9 @@ object WearableScheduleSync {
      private fun armAckTimeout(reason: String) {
          val exec = scheduler ?: Executors.newSingleThreadScheduledExecutor().also { scheduler = it }
          cancelAckTimeout()
@@ -496,7 +543,7 @@ index f2f8308..0f593af 100644
          ackTimeoutFuture = exec.schedule({
              NexioLog.w(TAG, "push ack timeout ($reason): no ack within ${ACK_TIMEOUT_SEC}s, sentAt=$inFlightSentAt")
              ackState = "TIMEOUT"
-@@ -822,9 +1220,14 @@ object WearableScheduleSync {
+@@ -822,9 +1267,14 @@ object WearableScheduleSync {
              sendError = "已送达但确认超时"
              lastPushOutcome = "已送达但确认超时（手环未回 ACK）"
              lastPushAt = System.currentTimeMillis()
@@ -513,7 +560,7 @@ index f2f8308..0f593af 100644
              }
          }, ACK_TIMEOUT_SEC, TimeUnit.SECONDS)
      }
-@@ -926,8 +1329,8 @@ object WearableScheduleSync {
+@@ -926,8 +1376,8 @@ object WearableScheduleSync {
                          lastResolveAt = System.currentTimeMillis()
                          NexioLog.i(TAG, "node ready: ${target.id} name=${target.name} reason=$diagSelectReason changed=$changed pending=${pendingPush.get()}")
                          bindMessageListener(target.id)
@@ -524,7 +571,7 @@ index f2f8308..0f593af 100644
                              ensurePermissionThenPush("node-ready", pendingScheduleName)
                          }
                      } else {
-@@ -1069,6 +1472,11 @@ object WearableScheduleSync {
+@@ -1069,6 +1519,11 @@ object WearableScheduleSync {
          measureDateCount = diagMeasureDateCount,
          measureMaxDateBytes = diagMeasureMaxDateBytes,
          batchStatusText = diagBatchStatus,
