@@ -1,0 +1,647 @@
+diff --git a/androidApp/src/main/java/com/haooz/chedule/ui/navigation/AppRouteContent.kt b/androidApp/src/main/java/com/haooz/chedule/ui/navigation/AppRouteContent.kt
+index 5ec3a69..54f9748 100644
+--- a/androidApp/src/main/java/com/haooz/chedule/ui/navigation/AppRouteContent.kt
++++ b/androidApp/src/main/java/com/haooz/chedule/ui/navigation/AppRouteContent.kt
+@@ -378,10 +378,20 @@ private fun AndroidBackupAndMigrationRoute(
+                 measureDateCount = d.measureDateCount,
+                 measureMaxDateBytes = d.measureMaxDateBytes,
+                 batchStatusText = d.batchStatusText,
++                offlinePromptVisible = d.offlinePromptVisible,
++                offlinePromptText = d.offlinePromptText,
++                offlinePromptBatch = d.offlinePromptBatch,
++                offlinePromptTotal = d.offlinePromptTotal,
++                resumeAvailable = d.resumeAvailable,
+                 lastPushAtText = if (d.lastPushAt > 0L) fmt.format(d.lastPushAt) else "",
+             )
+         },
+-        onEnterExportScreen = { WearableScheduleSync.launchWearScheduleApp(context) },
++        onResumeWearablePush = { WearableScheduleSync.retryResumeAfterOffline(context) },
++        onCancelWearablePush = { WearableScheduleSync.cancelOfflinePrompt() },
++        onEnterExportScreen = {
++            WearableScheduleSync.launchWearScheduleApp(context)
++            WearableScheduleSync.restoreResumeState(context)
++        },
+         // P5 可见性判据：本路由是栈顶目的地，且 Activity 处于 RESUMED（前台可见）；
+         // 被其它子页盖住 / 退到后台时为 false，门控不触发。
+         isRouteVisible = {
+diff --git a/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt b/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
+index f2f8308..0f593af 100644
+--- a/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
++++ b/androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
+@@ -14,6 +14,7 @@ import com.xiaomi.xms.wearable.message.MessageApi
+ import com.xiaomi.xms.wearable.message.OnMessageReceivedListener
+ import com.xiaomi.xms.wearable.node.Node
+ import com.xiaomi.xms.wearable.node.NodeApi
++import com.xiaomi.xms.wearable.exception.DeviceDisconnectedException
+ import java.util.concurrent.Executors
+ import java.util.concurrent.ScheduledExecutorService
+ import java.util.concurrent.ScheduledFuture
+@@ -58,6 +59,12 @@ data class PushDiagnostics(
+     val measureMaxDateBytes: Int = 0,
+     // gh6 P1 分批状态（只读展示）
+     val batchStatusText: String = "",
++    // gh7 掉线待确认 / 断点续传（只读展示）
++    val offlinePromptVisible: Boolean = false,
++    val offlinePromptText: String = "",
++    val offlinePromptBatch: Int = 0,
++    val offlinePromptTotal: Int = 0,
++    val resumeAvailable: Boolean = false,
+ )
+ 
+ /**
+@@ -173,6 +180,22 @@ object WearableScheduleSync {
+     @Volatile private var batchRetryCount: Int = 0
+     @Volatile private var diagBatchStatus: String = ""
+ 
++    // ---- gh7 掉线待确认 / 断点续传（回调链外的独立暂停态；续推由用户在提示条上确认） ----
++    @Volatile private var offlinePending: Boolean = false
++    @Volatile private var offlinePromptVisible: Boolean = false
++    @Volatile private var offlinePromptText: String = ""
++    @Volatile private var offlinePromptBatch: Int = 0
++    @Volatile private var offlinePromptTotal: Int = 0
++    @Volatile private var resumeAvailable: Boolean = false
++    /** 未确认批的 0-based 索引；-1 = 无断点 */
++    @Volatile private var offlinePendingIndex: Int = -1
++    /** 本轮已 ACK 确认到的最高 0-based 批索引；-1 = 一批都没确认 */
++    @Volatile private var offlineConfirmedUpTo: Int = -1
++    @Volatile private var offlineTotal: Int = 0
++    @Volatile private var offlineFingerprint: String = ""
++    @Volatile private var offlineScheduleName: String = ""
++    private var offlineCompletedDates: Set<String> = emptySet()
++
+     // ---- P5 拉起状态 ----
+     @Volatile private var lastLaunchState: String = ""
+     @Volatile private var lastLaunchAt: Long = 0L
+@@ -672,6 +695,9 @@ object WearableScheduleSync {
+         when (result) {
+             is WatchPayload.DayBatchResult.Failure -> finishRound(false, result.reason)
+             is WatchPayload.DayBatchResult.Success -> {
++                // 新一轮整表推送取代旧断点：清掉上一轮遗留的掉线待确认记录与提示
++                clearResumeBreakpoint()
++                resetOfflinePromptMemory()
+                 batchPayloads = result.batches
+                 batchTotal = result.batches.size
+                 batchIndex = 0
+@@ -713,6 +739,11 @@ object WearableScheduleSync {
+             .addOnFailureListener { e ->
+                 val detail = e.message ?: "sendMessage failed"
+                 NexioLog.w(TAG, "batch ${index + 1}/$batchTotal send fail: $detail")
++                // 掉线类失败：不做无意义退避重试，立即中止本轮并保留续传断点
++                if (isOfflineFailure(e)) {
++                    enterOfflinePending(index, detail)
++                    return@addOnFailureListener
++                }
+                 if (batchRetryCount < MAX_RETRY) {
+                     batchRetryCount += 1
+                     sendState = "RETRY"
+@@ -747,6 +778,8 @@ object WearableScheduleSync {
+      */
+     private fun finishRound(ok: Boolean, message: String) {
+         val total = batchTotal
++        // 复位前捕获失败批号：否则下面 batchIndex 已被清零，文案恒显「第 1/N 批」
++        val failedIndex = batchIndex
+         val dateKeys = batchPayloads.flatMap { it.dateKeys }.toSet()
+         cancelAckTimeout()
+         cancelPendingRetry()
+@@ -763,12 +796,17 @@ object WearableScheduleSync {
+             lastPushAt = System.currentTimeMillis()
+             diagBatchStatus = "第 $total/$total 批 · 完成"
+             persistLastBatchDates(dateKeys)
++            // 整轮成功收口：旧断点已被完整快照取代，清掉遗留续传记录
++            clearResumeBreakpoint()
+         } else {
+             sendState = "FAILED"
+             sendError = message
+             lastPushOutcome = "推送失败：$message"
+             lastPushAt = System.currentTimeMillis()
+-            diagBatchStatus = "第 ${batchIndex + 1}/$total 批推送失败：$message"
++            diagBatchStatus = "第 ${failedIndex + 1}/$total 批推送失败：$message"
++            // D2：收口失败但断点仍在（续传轮硬失败 / 在线 ACK 超时等）→ 重建待确认提示，
++            // 保证「重试续传 / 取消」入口始终可达；无断点的普通失败不受影响。
++            maybeRestorePromptFromBreakpoint()
+         }
+         releasePushSlot()
+         deliver(batchOnResult, ok, message)
+@@ -792,6 +830,363 @@ object WearableScheduleSync {
+         }.onFailure { NexioLog.w(TAG, "persist last batch dates fail: ${it.message}") }
+     }
+ 
++    // ── gh7 掉线待确认 / 断点续传 ──────────────────────────────────────────
++    // 状态机：分批轮 ACTIVE → 掉线（sendMessage 断连失败 / ACK 超时且节点转离线）→
++    //   OFFLINE_PENDING（中止本轮、释放推送槽、断点落盘、提示条等待用户确认）
++    //     ├─ 取消：清断点，回到空闲
++    //     └─ 重试续传：复查节点 → 离线则提示唤醒且不破坏断点；在线且指纹匹配 →
++    //           从 confirmedUpTo（回退一批）续推；指纹不匹配 → 静默丢弃旧断点。
++    // 全程仍是回调链驱动，续推入口由用户点击触发，不自动重连、不 sleep/while 等 ACK。
++
++    private const val KEY_RESUME_SID = "resume_sid"
++    private const val KEY_RESUME_HASH = "resume_hash"
++    private const val KEY_RESUME_TOTAL = "resume_total"
++    private const val KEY_RESUME_PENDING = "resume_pending_index"
++    private const val KEY_RESUME_CONFIRMED = "resume_confirmed_up_to"
++    private const val KEY_RESUME_DATES = "resume_completed_dates"
++    private const val KEY_RESUME_NAME = "resume_schedule_name"
++    private const val KEY_RESUME_NODE = "resume_node_id"
++
++    /** 持久化的续传断点（内存与本地偏好同源；读不到返回 null）。 */
++    private data class ResumeRecord(
++        val scheduleName: String,
++        val fingerprint: String,
++        val total: Int,
++        val pendingIndex: Int,
++        val confirmedUpTo: Int,
++        val completedDates: Set<String>,
++        val nodeId: String = "",
++    )
++
++    /** 离线失败识别：SDK 断连异常优先按类型判；兼容消息文本里的断连/离线关键字。 */
++    private fun isOfflineFailure(e: Throwable): Boolean {
++        if (e is DeviceDisconnectedException) return true
++        val msg = e.message ?: return false
++        return msg.contains("disconnect", ignoreCase = true) ||
++            msg.contains("offline", ignoreCase = true) ||
++            msg.contains("离线", ignoreCase = true) ||
++            msg.contains("未连接", ignoreCase = true)
++    }
++
++    /** 复查当前是否有在线节点（短等一次解析结果，套路与 ensurePermissionThenPush 一致）。 */
++    private fun nodeLooksOffline(): Boolean {
++        tryResolveNode()
++        try { Thread.sleep(350L) } catch (_: InterruptedException) { }
++        return nodeId == null
++    }
++
++    /** 计划指纹：日期列表排序后拼接的 FNV-1a 32 位哈希（十六进制）。课表/日期集变化即失配。 */
++    private fun planFingerprint(dateKeys: List<String>): String {
++        val joined = dateKeys.sorted().joinToString(",")
++        // FNV offset basis 2166136261 的 Int 位模式（-2128831035）；乘法按 Int 回绕
++        var h: Int = -2128831035
++        for (c in joined) {
++            h = h xor c.code
++            h *= 0x01000193
++        }
++        return "%08x".format(h)
++    }
++
++    /**
++     * 续传前对账：断点记录的已完成日期集，必须与重建批次里已确认前缀
++     * （0..confirmedUpTo）覆盖的日期集一致；不一致视为陈旧断点丢弃。
++     */
++    private fun completedDatesMatch(record: ResumeRecord, batches: List<WatchPayload.DayBatchPayload>): Boolean {
++        val rebuilt = batches.take(record.confirmedUpTo + 1).flatMap { it.dateKeys }.toSet()
++        return record.completedDates == rebuilt
++    }
++
++    /** 把断点写入 `course_schedule_prefs`（封装写法与 last_batch_dates_ 一致）。 */
++    private fun persistResumeBreakpoint(record: ResumeRecord, sid: String) {
++        runCatching {
++            AppStorage.store("course_schedule_prefs").edit {
++                putString(KEY_RESUME_SID, sid)
++                putString(KEY_RESUME_HASH, record.fingerprint)
++                putInt(KEY_RESUME_TOTAL, record.total)
++                putInt(KEY_RESUME_PENDING, record.pendingIndex)
++                putInt(KEY_RESUME_CONFIRMED, record.confirmedUpTo)
++                putStringSet(KEY_RESUME_DATES, record.completedDates)
++                putString(KEY_RESUME_NAME, record.scheduleName)
++                putString(KEY_RESUME_NODE, record.nodeId)
++            }
++        }.onFailure { NexioLog.w(TAG, "persist resume breakpoint fail: ${it.message}") }
++    }
++
++    /** 读取本地断点；无记录 / 解析失败返回 null（不抛错）。 */
++    private fun readResumeBreakpoint(): ResumeRecord? {
++        return runCatching {
++            val store = AppStorage.store("course_schedule_prefs")
++            if (!store.contains(KEY_RESUME_HASH)) return null
++            ResumeRecord(
++                scheduleName = store.getString(KEY_RESUME_NAME, ""),
++                fingerprint = store.getString(KEY_RESUME_HASH, ""),
++                total = store.getInt(KEY_RESUME_TOTAL, 0),
++                pendingIndex = store.getInt(KEY_RESUME_PENDING, -1),
++                confirmedUpTo = store.getInt(KEY_RESUME_CONFIRMED, -1),
++                completedDates = store.getStringSet(KEY_RESUME_DATES, emptySet()),
++                nodeId = store.getString(KEY_RESUME_NODE, ""),
++            )
++        }.getOrNull()
++    }
++
++    /** 清除本地续传断点（成功收口 / 用户取消 / 指纹失配时调用）。 */
++    private fun clearResumeBreakpoint() {
++        runCatching {
++            AppStorage.store("course_schedule_prefs").edit {
++                remove(KEY_RESUME_SID)
++                remove(KEY_RESUME_HASH)
++                remove(KEY_RESUME_TOTAL)
++                remove(KEY_RESUME_PENDING)
++                remove(KEY_RESUME_CONFIRMED)
++                remove(KEY_RESUME_DATES)
++                remove(KEY_RESUME_NAME)
++                remove(KEY_RESUME_NODE)
++            }
++        }.onFailure { NexioLog.w(TAG, "clear resume breakpoint fail: ${it.message}") }
++    }
++
++    /** 只清内存待确认态，不动本地断点。 */
++    private fun resetOfflinePromptMemory() {
++        offlinePending = false
++        offlinePromptVisible = false
++        resumeAvailable = false
++        offlinePromptText = ""
++        offlinePromptBatch = 0
++        offlinePromptTotal = 0
++        offlinePendingIndex = -1
++        offlineConfirmedUpTo = -1
++        offlineTotal = 0
++        offlineFingerprint = ""
++        offlineScheduleName = ""
++        offlineCompletedDates = emptySet()
++    }
++
++    /**
++     * 从本地断点重建待确认提示态（纯内存填充，不触发推送）。
++     * 供续传轮收口失败（断点仍在）与回到导出页恢复两处复用。
++     */
++    private fun fillPromptFromRecord(record: ResumeRecord, promptText: String) {
++        offlinePending = true
++        resumeAvailable = true
++        offlinePromptVisible = true
++        offlinePromptBatch = record.pendingIndex + 1
++        offlinePromptTotal = record.total
++        offlinePromptText = promptText
++        offlinePendingIndex = record.pendingIndex
++        offlineConfirmedUpTo = record.confirmedUpTo
++        offlineTotal = record.total
++        offlineFingerprint = record.fingerprint
++        offlineScheduleName = record.scheduleName
++        offlineCompletedDates = record.completedDates
++    }
++
++    /** 断点仍可读时重建提示；无断点直接返回。 */
++    private fun maybeRestorePromptFromBreakpoint() {
++        val record = readResumeBreakpoint() ?: return
++        fillPromptFromRecord(record, "续传中断，第 ${record.pendingIndex + 1}/${record.total} 批未确认")
++        diagBatchStatus = offlinePromptText
++    }
++
++    /**
++     * 掉线中止分批轮：不做退避重试，释放推送槽，断点落盘并置「待确认」提示态。
++     * @param index 未确认批的 0-based 索引；@param detail 诊断用失败细节。
++     */
++    private fun enterOfflinePending(index: Int, detail: String) {
++        val total = batchTotal
++        val confirmedUpTo = (index - 1).coerceAtLeast(-1)
++        val completedDates = batchPayloads.take(index).flatMap { it.dateKeys }.toSet()
++        val fingerprint = planFingerprint(batchPayloads.flatMap { it.dateKeys })
++        val sid = batchScheduleName.ifEmpty { CourseRepository.getInstance().getCurrentScheduleId() }
++        val record = ResumeRecord(
++            scheduleName = batchScheduleName,
++            fingerprint = fingerprint,
++            total = total,
++            pendingIndex = index,
++            confirmedUpTo = confirmedUpTo,
++            completedDates = completedDates,
++            nodeId = batchNodeId,
++        )
++        persistResumeBreakpoint(record, sid)
++
++        cancelAckTimeout()
++        cancelPendingRetry()
++        inFlightSentAt = -1L
++        batchRoundActive = false
++        // 不挂起补推：续传由用户在提示条上确认，避免节点一回来就被自动补推覆盖断点
++        pendingPush.set(false)
++        batchPayloads = emptyList()
++        batchTotal = 0
++        batchIndex = 0
++        batchRetryCount = 0
++
++        offlinePending = true
++        resumeAvailable = true
++        offlinePromptVisible = true
++        offlinePromptBatch = index + 1
++        offlinePromptTotal = total
++        offlinePromptText = "手环已掉线，第 ${offlinePromptBatch}/$total 批未确认"
++        offlinePendingIndex = index
++        offlineConfirmedUpTo = confirmedUpTo
++        offlineTotal = total
++        offlineFingerprint = fingerprint
++        offlineScheduleName = batchScheduleName
++        offlineCompletedDates = completedDates
++
++        sendState = "FAILED"
++        sendError = detail.ifEmpty { "手环已掉线" }
++        lastPushOutcome = offlinePromptText
++        lastPushAt = System.currentTimeMillis()
++        diagBatchStatus = offlinePromptText
++
++        releasePushSlot()
++        deliver(batchOnResult, false, offlinePromptText)
++        batchOnResult = null
++        if (batchReason == "manual-export") fireManualOutcome(false, offlinePromptText)
++        NexioLog.w(TAG, "batch round paused offline at ${index + 1}/$total, resume ready")
++    }
++
++    /**
++     * 用户在提示条上点「重试续传」：先复查节点，仍离线则提示唤醒且保留断点；
++     * 在线则校验断点指纹，匹配后从回退一批的位置续推，已确认批不重发。
++     */
++    fun retryResumeAfterOffline(context: Context) {
++        if (!initialized.get()) init(context)
++        val exec = scheduler ?: Executors.newSingleThreadScheduledExecutor().also { scheduler = it }
++        exec.execute {
++            // 1) 复查节点：仍离线就提示，不反复弹重试、不破坏断点
++            tryResolveNode()
++            try { Thread.sleep(350L) } catch (_: InterruptedException) { }
++            val id = nodeId ?: cachedNodeId
++            if (id == null) {
++                NexioLog.w(TAG, "resume skipped: node still offline")
++                mainHandler.post { showToast("手环仍离线，请先唤醒手环", longDuration = true) }
++                return@execute
++            }
++            val record = readResumeBreakpoint()
++            if (record == null) {
++                resetOfflinePromptMemory()
++                return@execute
++            }
++            // D4：断点绑定的目标节点与当前在线节点不一致 → 丢弃断点，不跨手环续传
++            if (record.nodeId.isNotEmpty() && record.nodeId != id) {
++                clearResumeBreakpoint()
++                resetOfflinePromptMemory()
++                mainHandler.post { showToast("目标手环已变化，请重新导出", longDuration = true) }
++                return@execute
++            }
++            val repo = CourseRepository.getInstance()
++            val sid = record.scheduleName.ifEmpty { repo.getCurrentScheduleId() }
++            val result = runCatching {
++                WatchPayload.buildDayBatches(repo, appContext, record.scheduleName, readLastBatchDates(sid))
++            }.getOrElse {
++                WatchPayload.DayBatchResult.Failure("分批组装异常：${it.message ?: "未知错误"}")
++            }
++            when (result) {
++                is WatchPayload.DayBatchResult.Failure -> {
++                    clearResumeBreakpoint()
++                    resetOfflinePromptMemory()
++                    mainHandler.post { showToast("课表已变化，无法续传，请重新导出", longDuration = true) }
++                }
++                is WatchPayload.DayBatchResult.Success -> {
++                    val currentHash = planFingerprint(result.batches.flatMap { it.dateKeys })
++                    if (currentHash != record.fingerprint || result.batches.size != record.total) {
++                        // 指纹 / 批数不匹配：课表已变，旧断点静默丢弃，不弹错
++                        clearResumeBreakpoint()
++                        resetOfflinePromptMemory()
++                        NexioLog.i(TAG, "resume breakpoint stale, dropped ($currentHash)")
++                        return@execute
++                    }
++                    // D5：已完成日期集对账不一致 → 视为陈旧断点静默丢弃
++                    if (!completedDatesMatch(record, result.batches)) {
++                        clearResumeBreakpoint()
++                        resetOfflinePromptMemory()
++                        NexioLog.i(TAG, "resume breakpoint stale: completed dates mismatch")
++                        return@execute
++                    }
++                    if (!pushing.compareAndSet(false, true)) {
++                        mainHandler.post { showToast("上一次推送还在进行，请稍后再试") }
++                        return@execute
++                    }
++                    // 回退一批续推：confirmedUpTo 为已确认最高索引，从此处重发（安全边际）
++                    val resumeIndex = record.confirmedUpTo.coerceIn(0, result.batches.lastIndex)
++                    // D1：续推轮不在此清断点；后续硬失败 / 在线超时由 finishRound 依据断点重建提示，
++                    // 断点只在整轮成功、用户取消、指纹/节点/日期对账失配时清除。
++                    resetOfflinePromptMemory()
++                    batchReason = "resume"
++                    batchScheduleName = record.scheduleName
++                    batchNodeId = id
++                    batchOnResult = null
++                    batchRetryCount = 0
++                    batchPayloads = result.batches
++                    batchTotal = result.batches.size
++                    batchRoundActive = true
++                    // D6：清掉上一轮迟到的 ACK / 超时任务与在途观测态，避免误配到续传批
++                    cancelAckTimeout()
++                    cancelPendingRetry()
++                    inFlightSentAt = -1L
++                    ackState = "NONE"
++                    sendState = "UNKNOWN"
++                    NexioLog.i(TAG, "resume batch round from index $resumeIndex, total=${batchTotal}")
++                    sendBatch(resumeIndex)
++                }
++            }
++        }
++    }
++
++    /** 用户在提示条上点「取消」：丢弃断点与待确认态。未 init 时只清内存，不碰存储。 */
++    fun cancelOfflinePrompt() {
++        if (initialized.get()) clearResumeBreakpoint()
++        resetOfflinePromptMemory()
++        diagBatchStatus = ""
++        NexioLog.i(TAG, "offline prompt cancelled by user")
++    }
++
++    /**
++     * 回到导出页时恢复断点待确认态：重读本地记录并与当前课表指纹核对；
++     * 无记录 / 组装失败 / 指纹失配都静默清掉，不弹错。纯只读重建，不触发推送。
++     */
++    fun restoreResumeState(context: Context) {
++        if (!initialized.get()) init(context)
++        val exec = scheduler ?: Executors.newSingleThreadScheduledExecutor().also { scheduler = it }
++        exec.execute {
++            val record = readResumeBreakpoint()
++            if (record == null) {
++                resetOfflinePromptMemory()
++                return@execute
++            }
++            // D4：恢复态同样校验目标节点；不一致静默丢弃，不跨手环提示续传。
++            tryResolveNode()
++            try { Thread.sleep(350L) } catch (_: InterruptedException) { }
++            val onlineId = nodeId ?: cachedNodeId
++            if (record.nodeId.isNotEmpty() && onlineId != null && record.nodeId != onlineId) {
++                clearResumeBreakpoint()
++                resetOfflinePromptMemory()
++                NexioLog.i(TAG, "restore resume state: node changed, breakpoint dropped")
++                return@execute
++            }
++            val repo = CourseRepository.getInstance()
++            val sid = record.scheduleName.ifEmpty { repo.getCurrentScheduleId() }
++            val result = runCatching {
++                WatchPayload.buildDayBatches(repo, appContext, record.scheduleName, readLastBatchDates(sid))
++            }.getOrNull()
++            if (result !is WatchPayload.DayBatchResult.Success) {
++                clearResumeBreakpoint()
++                resetOfflinePromptMemory()
++                return@execute
++            }
++            val currentHash = planFingerprint(result.batches.flatMap { it.dateKeys })
++            if (currentHash != record.fingerprint || result.batches.size != record.total) {
++                clearResumeBreakpoint()
++                resetOfflinePromptMemory()
++                NexioLog.i(TAG, "restore resume state: stale breakpoint dropped")
++                return@execute
++            }
++            // 恢复态仅做指纹 / 批数 / 节点校验；completedDates 在此仅观测留存，不参与决策。
++            fillPromptFromRecord(record, "手环已掉线，第 ${record.pendingIndex + 1}/${record.total} 批未确认")
++            diagBatchStatus = offlinePromptText
++        }
++    }
++
+     /** 统一记录一次发送失败到诊断快照并释放推送槽。 */
+     private fun recordSendFailure(
+         detail: String,
+@@ -815,6 +1210,9 @@ object WearableScheduleSync {
+     private fun armAckTimeout(reason: String) {
+         val exec = scheduler ?: Executors.newSingleThreadScheduledExecutor().also { scheduler = it }
+         cancelAckTimeout()
++        // 提交时快照批号/总批数：超时回调晚到期间批次状态可能已被收口复位，文案必须用快照值
++        val snapshotIndex = batchIndex
++        val snapshotTotal = batchTotal
+         ackTimeoutFuture = exec.schedule({
+             NexioLog.w(TAG, "push ack timeout ($reason): no ack within ${ACK_TIMEOUT_SEC}s, sentAt=$inFlightSentAt")
+             ackState = "TIMEOUT"
+@@ -822,9 +1220,14 @@ object WearableScheduleSync {
+             sendError = "已送达但确认超时"
+             lastPushOutcome = "已送达但确认超时（手环未回 ACK）"
+             lastPushAt = System.currentTimeMillis()
+-            // 分批轮中 ACK 超时同样收口到 finishRound（不重试、不继续推下一批）
++            // 分批轮中 ACK 超时：先复查节点是否已转离线 —— 离线进掉线待确认；
++            // 仍在线则走原有收口语义（不重试、不继续推下一批）。
+             if (batchRoundActive) {
+-                finishRound(false, "第 ${batchIndex + 1}/$batchTotal 批确认超时")
++                if (nodeLooksOffline()) {
++                    enterOfflinePending(snapshotIndex, "ACK 超时且节点已离线")
++                } else {
++                    finishRound(false, "第 ${snapshotIndex + 1}/$snapshotTotal 批确认超时")
++                }
+             }
+         }, ACK_TIMEOUT_SEC, TimeUnit.SECONDS)
+     }
+@@ -926,8 +1329,8 @@ object WearableScheduleSync {
+                         lastResolveAt = System.currentTimeMillis()
+                         NexioLog.i(TAG, "node ready: ${target.id} name=${target.name} reason=$diagSelectReason changed=$changed pending=${pendingPush.get()}")
+                         bindMessageListener(target.id)
+-                        // 连上后补推排队的课表
+-                        if (changed || pendingPush.get()) {
++                        // 连上后补推排队的课表；掉线待确认期间不自动补推 —— 续传由用户在提示条上确认
++                        if ((changed || pendingPush.get()) && !offlinePending) {
+                             ensurePermissionThenPush("node-ready", pendingScheduleName)
+                         }
+                     } else {
+@@ -1069,6 +1472,11 @@ object WearableScheduleSync {
+         measureDateCount = diagMeasureDateCount,
+         measureMaxDateBytes = diagMeasureMaxDateBytes,
+         batchStatusText = diagBatchStatus,
++        offlinePromptVisible = offlinePromptVisible,
++        offlinePromptText = offlinePromptText,
++        offlinePromptBatch = offlinePromptBatch,
++        offlinePromptTotal = offlinePromptTotal,
++        resumeAvailable = resumeAvailable,
+     )
+ 
+     /**
+diff --git a/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/BackupAndMigrationScreen.kt b/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/BackupAndMigrationScreen.kt
+index 284aa35..a58dad5 100644
+--- a/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/BackupAndMigrationScreen.kt
++++ b/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/BackupAndMigrationScreen.kt
+@@ -141,6 +141,12 @@ data class WearableDiag(
+     // gh6 P1 分批状态（只读展示）
+     val batchStatusText: String = "",
+     val lastPushAtText: String = "",
++    // gh7 掉线待确认 / 断点续传（只读展示）
++    val offlinePromptVisible: Boolean = false,
++    val offlinePromptText: String = "",
++    val offlinePromptBatch: Int = 0,
++    val offlinePromptTotal: Int = 0,
++    val resumeAvailable: Boolean = false,
+ )
+ 
+ /** 诊断面板分组小标题。 */
+@@ -208,6 +214,10 @@ fun BackupAndMigrationScreen(
+     wearableDiag: () -> WearableDiag? = { null },
+     /** 互联权限未授予时，跳转系统设置 / 小米运动健康引导授权（Android 专有）。 */
+     onOpenWearPermissionSettings: () -> Unit = {},
++    /** gh7：掉线待确认后点「重试续传」（Android 专有；未注入为空操作）。 */
++    onResumeWearablePush: () -> Unit = {},
++    /** gh7：掉线待确认后点「取消」，丢弃断点（Android 专有；未注入为空操作）。 */
++    onCancelWearablePush: () -> Unit = {},
+     /** 是否展示「口令分享导出」（需要出图 + 系统分享能力）。 */
+     showShareCodeExport: Boolean = true,
+     /** 是否展示「同步到日历」（需要系统日历写入能力）。 */
+@@ -303,9 +313,12 @@ fun BackupAndMigrationScreen(
+                 .collect { offset -> listScrollY = offset }
+         }
+         LaunchedEffect(mode) {
+-            // 本页级 effect 只刷新诊断快照；拉起门控在路由层（AppRoutes.kt P5）
+-            if (mode == ScheduleDataManageMode.Export) {
++            // 本页级 effect 刷新诊断快照；拉起门控在路由层（AppRoutes.kt P5）。
++            // 导出页轮询快照：掉线提示条 / 续传态是异步出现的，单次拉取赶不上中途掉线。
++            if (mode != ScheduleDataManageMode.Export) return@LaunchedEffect
++            while (true) {
+                 pushDiag = wearableDiag()
++                kotlinx.coroutines.delay(1500)
+             }
+         }
+         LazyColumn(
+@@ -687,6 +700,41 @@ fun BackupAndMigrationScreen(
+                                 "推送诊断",
+                                 color = NexioTheme.colorScheme.onSurface
+                             )
++                            // gh7：掉线待确认提示条（标题下方、诊断行之上）；样式沿用本卡片既有排版
++                            if (diag != null && diag.offlinePromptVisible) {
++                                Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
++                                    Text(
++                                        diag.offlinePromptText,
++                                        color = NexioTheme.colorScheme.onSurface
++                                    )
++                                    Row(
++                                        modifier = Modifier
++                                            .fillMaxWidth()
++                                            .padding(top = 8.dp),
++                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
++                                    ) {
++                                        FlatTextButton(
++                                            text = "取消",
++                                            onClick = {
++                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
++                                                onCancelWearablePush()
++                                                pushDiag = wearableDiag()
++                                            },
++                                            modifier = Modifier.weight(1f)
++                                        )
++                                        FlatTextButton(
++                                            text = "重试续传",
++                                            onClick = {
++                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
++                                                onResumeWearablePush()
++                                                pushDiag = wearableDiag()
++                                            },
++                                            colors = ButtonDefaults.textButtonColorsPrimary(),
++                                            modifier = Modifier.weight(1f)
++                                        )
++                                    }
++                                }
++                            }
+                             if (diag == null) {
+                                 Text(
+                                     "读取中…",
+diff --git a/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/navigation/AppRoutes.kt b/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/navigation/AppRoutes.kt
+index 94a54b5..e1356a4 100644
+--- a/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/navigation/AppRoutes.kt
++++ b/ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/navigation/AppRoutes.kt
+@@ -1607,6 +1607,10 @@ fun BackupAndMigrationRoute(
+     /** P5：本页是否为当前可见目的地（路由层提供；非可见时门控不触发）。 */
+     isRouteVisible: () -> Boolean = { true },
+     onOpenWearPermissionSettings: () -> Unit = {},
++    /** gh7：掉线待确认后点「重试续传」（Android 专有；未注入为空操作）。 */
++    onResumeWearablePush: () -> Unit = {},
++    /** gh7：掉线待确认后点「取消」，丢弃断点（Android 专有；未注入为空操作）。 */
++    onCancelWearablePush: () -> Unit = {},
+     showShareCodeExport: Boolean = true,
+     showCalendarSync: Boolean = true,
+     showWearableExport: Boolean = true,
+@@ -1676,6 +1680,8 @@ fun BackupAndMigrationRoute(
+                 onSyncToCalendar = onSyncToCalendar,
+                 wearableDiag = wearableDiag,
+                 onOpenWearPermissionSettings = onOpenWearPermissionSettings,
++                onResumeWearablePush = onResumeWearablePush,
++                onCancelWearablePush = onCancelWearablePush,
+                 showShareCodeExport = showShareCodeExport,
+                 showCalendarSync = showCalendarSync,
+                 showWearableExport = showWearableExport,

@@ -148,6 +148,16 @@ jobs:
           grep -q "buildDayBatches" "$WP" || { echo "❌ gh6 分批组装入口缺失"; exit 1; }
           grep -q "batchIndex" "$WS" || { echo "❌ gh6 批次推进索引缺失"; exit 1; }
           grep -q "last_batch_dates_" "$WS" || { echo "❌ gh6 上次日期集持久化键缺失"; exit 1; }
+          # gh7: 分批推送掉线即停 + 断点续传（提示条等待用户确认，回退一批续推；批号文案修复）
+          git show master:patches/nexio-push-resume.patch > /tmp/pg7.patch
+          git apply --3way /tmp/pg7.patch || git apply /tmp/pg7.patch
+          grep -q "offlinePromptVisible" "$WS" || { echo "❌ gh7 掉线待确认标记缺失"; exit 1; }
+          grep -q "enterOfflinePending" "$WS" || { echo "❌ gh7 掉线中止入口缺失"; exit 1; }
+          grep -q "retryResumeAfterOffline" "$WS" || { echo "❌ gh7 续传入口缺失"; exit 1; }
+          grep -q "resume_confirmed_up_to" "$WS" || { echo "❌ gh7 断点持久化键缺失"; exit 1; }
+          grep -q "completedDatesMatch" "$WS" || { echo "❌ gh7 断点日期对账缺失"; exit 1; }
+          grep -q "failedIndex" "$WS" || { echo "❌ gh7 失败批号快照缺失"; exit 1; }
+          grep -q "onResumeWearablePush" "$UI" || { echo "❌ gh7 提示条续传入参缺失"; exit 1; }
           # 残留校验：旧 preflight 拉起 / LAUNCH_READY_WAIT_SEC 必须为 0（liquidClear 由上方 P10 块校验）
           if grep -q "preflight\|LAUNCH_READY_WAIT_SEC" "$WS"; then
             echo "❌ 旧 P14 preflight/等待常量残留（应为 0）"; exit 1

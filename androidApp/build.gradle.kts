@@ -28,8 +28,8 @@ android {
         applicationId = "com.haooz.chedule"
         minSdk = 26
         targetSdk = 37
-        versionCode = 173
-        versionName = "1.7.3-1120"
+        versionCode = 17307
+        versionName = "1.7.3-gh7"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
