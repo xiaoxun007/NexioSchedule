@@ -1,0 +1,102 @@
+# 临时版：上游原样代码（基线 HaoZai000/NexioSchedule@b1fa7373），零补丁，仅以调试密钥签名。
+# 用途：配合手环端 2.0.6 整表协议的临时发版。
+# 本工作流不做上游同步、不重放任何 patches/；版本号保持上游源码原值，不做注入。
+name: 临时版-上游原样签名构建
+
+on:
+  push:
+    branches: [temp/upstream-pristine]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出本分支
+        uses: actions/checkout@v4
+
+      - name: JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: 安装 Android SDK（platform 37 / build-tools 37.0.0）
+        run: |
+          SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKMANAGER" --install "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" 2>&1 | grep -vE "^\[|Fetch remote|Computing updates" || true
+
+      - name: 还原调试签名密钥
+        run: |
+          base64 -d signing/debug.keystore.b64 > signing/debug.keystore
+          chmod 600 signing/debug.keystore
+
+      - name: 构建 Release APK（不注入版本号，保持上游源码原值）
+        run: |
+          chmod +x gradlew
+          ./gradlew :androidApp:assembleRelease --no-daemon
+
+      - name: zipalign + 调试密钥签名
+        id: sign
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT="$SDK_ROOT/build-tools/37.0.0"
+          OUT_DIR=androidApp/build/outputs
+          mkdir -p "$OUT_DIR/final"
+          SRC_APK=""
+          for p in "$OUT_DIR/apk/release/app-release-unsigned.apk" "$OUT_DIR/apk/release/app-release.apk"; do
+            [ -f "$p" ] && SRC_APK="$p" && break
+          done
+          [ -z "$SRC_APK" ] && SRC_APK=$(ls "$OUT_DIR/apk/release/"*.apk 2>/dev/null | head -1)
+          [ -z "$SRC_APK" ] && { echo "❌ 未找到 APK 构建产物"; exit 1; }
+          echo "签名源 APK: $SRC_APK"
+          APK_NAME="Nexio.v1.7.4-1122-temp.apk"
+          "$BT/zipalign" -f 4 "$SRC_APK" "$OUT_DIR/final/aligned.apk"
+          "$BT/apksigner" sign --ks signing/debug.keystore --ks-pass pass:android \
+            --ks-key-alias androiddebugkey --key-pass pass:android \
+            --out "$OUT_DIR/final/${APK_NAME}" "$OUT_DIR/final/aligned.apk"
+          "$BT/apksigner" verify "$OUT_DIR/final/${APK_NAME}"
+          ls -lh "$OUT_DIR/final/"
+
+      - name: 上传 APK 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexioSchedule-pristine-apk
+          path: androidApp/build/outputs/final/Nexio.v*.apk
+
+      - name: 创建 prerelease Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="v1.7.4-1122-temp"
+          ASSET="androidApp/build/outputs/final/Nexio.v1.7.4-1122-temp.apk"
+          python3 - <<'PYEOF'
+          lines = [
+              "### 临时版：上游原样，仅签名不同，用于配合手环 2.0.6",
+              "",
+              "- **代码基线**：HaoZai000/NexioSchedule@b1fa7373（上游 tag v1.7.4-1122 指向的同一 commit）",
+              "- **代码状态**：上游原样、零补丁，未应用本 fork 的任何定制；与本仓库 main 的 `-gh` 系列不同",
+              "- **版本号**：源码原值 versionCode `173` / versionName `1.7.3-1120`，CI 未做版本注入",
+              "- **签名**：Android 调试密钥（alias androiddebugkey），可侧载安装",
+              "",
+              "### ⚠️ 安装注意（务必先读）",
+              "- 本包 versionCode `173` **低于**已发布 gh7 的 `17307`，**不能覆盖安装**",
+              "- 必须先卸载设备上的旧包；卸载会丢失本地课表数据，请先在应用内备份",
+              "- 卸载后重新安装本包，再与手环配对推送",
+              "- 本包为临时适配版，仅用于对齐手环端 2.0.6 整表协议",
+              "",
+              "全文由 AI 辅助生成。",
+          ]
+          open("/tmp/notes.md", "w").write("\n".join(lines) + "\n")
+          PYEOF
+          gh release create "$TAG" "$ASSET" \
+            --repo xiaoxun007/NexioSchedule \
+            --title "临时版：上游原样，仅签名不同，用于配合手环 2.0.6" \
+            --notes-file /tmp/notes.md \
+            --prerelease
