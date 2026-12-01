@@ -158,6 +158,15 @@ jobs:
           grep -q "completedDatesMatch" "$WS" || { echo "❌ gh7 断点日期对账缺失"; exit 1; }
           grep -q "failedIndex" "$WS" || { echo "❌ gh7 失败批号快照缺失"; exit 1; }
           grep -q "onResumeWearablePush" "$UI" || { echo "❌ gh7 提示条续传入参缺失"; exit 1; }
+          # gh8: 推送窗口收窄到 5 周（W-2 .. W+2）；排在 batching/resume 之后（只改 holidayWindow，上下文不冲突）
+          git show master:patches/nexio-push-window-5w.patch > /tmp/pg8.patch
+          git apply --3way /tmp/pg8.patch || git apply /tmp/pg8.patch
+          grep -q "WINDOW_LEAD_WEEKS" "$WP" || { echo "❌ gh8 窗口前置周常量缺失"; exit 1; }
+          grep -q "WINDOW_TAIL_WEEKS" "$WP" || { echo "❌ gh8 窗口后置周常量缺失"; exit 1; }
+          grep -q "degrade to today" "$WP" || { echo "❌ gh8 空交集退化标记缺失"; exit 1; }
+          if grep -q "HOLIDAY_WINDOW_PAD_DAYS" "$WP"; then
+            echo "❌ gh8 整学期窗口余量常量残留（应为 0）"; exit 1
+          fi
           # 残留校验：旧 preflight 拉起 / LAUNCH_READY_WAIT_SEC 必须为 0（liquidClear 由上方 P10 块校验）
           if grep -q "preflight\|LAUNCH_READY_WAIT_SEC" "$WS"; then
             echo "❌ 旧 P14 preflight/等待常量残留（应为 0）"; exit 1
