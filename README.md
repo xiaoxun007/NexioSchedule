@@ -19,6 +19,20 @@
 
 ---
 
+> **本仓库为 [HaoZai000/NexioSchedule](https://github.com/HaoZai000/NexioSchedule) 的个人定制 fork**，版本号格式 `上游主版本-gh{n}`（上游升次版本后 gh 从 1 重计）。相对上游的定制：
+>
+> 1. **勿扰保持**：下课后不再自动恢复课前静音/勿扰，需手动关闭
+> 2. **手环推送诊断与节点选择**：诊断面板展示全量在线节点、选中节点与匹配方式、对端应用预检、发送状态/载荷/ACK 观测；发送前强制刷新节点、按设备名匹配目标手环、预检未识别即阻断；导出页反馈与互联权限引导
+> 3. **移除统计上报**：安装/活跃上报 no-op，不再向统计服务发请求（保留设备 ID 生成）
+> 4. **去掉启动自动更新弹窗**：启动不弹更新提示；设置页手动检查保留，更新检测/下载指向本 fork Releases
+> 5. **推送链路可靠性**：P5 门控拉起——仅当本页是栈顶目的地、Activity 前台 RESUMED 且停在导出 tab 的上升沿才拉起手环端 App，拉起首参为 nodeId（真机验证，传包名会报 `app not installed`），30s 节流，失败不阻断任何流程，拉起状态与「对端应用」三态（已安装/未安装/未查询）在诊断面板只读展示；发送失败按 1s/2s 退避重试最多 2 次（ACK 超时不重试）；消息监听绑定态观测、发送前补绑、入站 `data` 嵌套解包与解析异常面板可见。启动期 / 首页 / 其它页面 / 后台均不会自动拉起手环端 App
+> 6. **大课表按日期自动分批推送**：整包超过 10 KB 时不再单发整表，改为按日期贪心装箱成多批（首批 `replace` 带设置/节次表/完整假期，后续 `upsert` 每批重复携带完整假期），逐批等手环 ACK 再发下一批；小课表（≤10 KB）仍走原整表单包路径，行为不变。诊断面板新增整包字节、日期条目数、最大单日期字节与分批进度只读行
+> 7. **推送窗口收窄到 5 周**：holidays / overrides / 分批日期条目只覆盖当前教学周前后各 2 周（W-2 .. W+2，共 35 天），窗口与学期区间取交集，交集为空退化为仅今天一天；课程 `courses` 仍整表下发、不按周裁剪；掉线即停、断点续传、诊断面板、Toast 等既有行为不变
+>
+> **已知限制**：分批模式按日期下发，单条日期条目超 32 KB 或日期条目超 400 个会整轮失败并在面板给出原因（不静默截断）；任一批重试后仍失败即中止整轮，已成功批次的日期保留在手环，下次推送整轮重推。
+>
+> 补丁与签名见 `patches/`、`signing/`；workflow 仅手动触发（已停用定时 cron），默认只构建上传 artifact，勾选 `publish_release` 才创建 Release。
+
 ## 界面
 
 <div align="center">
@@ -41,7 +55,7 @@
 |---|---|
 | 周视图 | 每周一页网格，左右翻周，右上角可直接跳转指定周 |
 | 时间轴视图 | 把课程按真实起止时间纵向排列，可在外观页里与周视图互相切换；可选「时间轴按真实时长」 |
-| 今日页 | 当天课程按上午 / 下午 / 晚上分组，显示未开始 / 正在进行 / 已结束状态，可跳转任意日期 |
+| 今日页 | 当天课程按上午 / 下午 / 晚上分组，显示未开始 / 正在上课 / 已结束状态，可跳转任意日期 |
 | 课程字段 | 课程名、地点、教师、自定义颜色、上课周次（全周 / 单周 / 双周 / 自定义）、备注 |
 | 午休与晚休 | 可在卡片上显示午休 / 晚休分界线 |
 | 空名课程 | 课程名留空时，课表上统一显示为「特殊课程」 |
@@ -57,13 +71,13 @@
 |---|---|
 | 视图 | 周视图 / 时间轴视图；时间轴是否按真实时长 |
 | 壁纸 | 选择 / 清除壁纸、壁纸亮度、壁纸模糊 |
-| 卡片效果 | 卡片着色程度、不透明度、模糊、折射；材质档支持「柔光玻璃」「清透磨砂」「无材质」，顶栏可切换「真·渐进模糊」 |
+| 卡片效果 | 卡片着色程度、不透明度、模糊、折射；材质档支持「无材质」「性能优先」 |
 | 卡片形状 | 课程卡片高度、圆角、内容对齐方式 |
 | 卡片文字 | 文字颜色、文字缩放比例、显示地点、显示教师 |
 | 分隔线 | 午休 / 晚休分界线开关 |
 | 默认主题 | 跟随应用 / 跟随系统 |
 
-卡片与洞共用同一套连续曲率圆角（Squircle）轮廓，玻璃部分的模糊、折射与边缘高光由独立库 [SoftGlass](https://github.com/HaoZai000/SoftGlass) 实现。
+底层用连续曲率圆角（Squircle）裁切，卡片与洞共用同一套轮廓；玻璃部分的模糊、折射、边缘高光由本地 fork 的 backdrop 实现。
 
 ## 多课表与排班
 
@@ -86,7 +100,7 @@
 ## 备份与同步
 
 - **本地备份**：全部备份或单独备份某张课表到设备存储，带备份历史列表
-- **WebDAV 云同步**：配置后一键备份 / 恢复，可测试连接
+- **WebDAV 云备份**：配置后一键备份 / 恢复，可测试连接
 - **口令分享**：把课表编码成口令分享给他人，或从口令导入
 
 ## 课程提醒
@@ -97,7 +111,7 @@
 | 次日课程提醒 | 明天课程、首节时间、地点，附带「定闹钟」建议 |
 | 课中提醒 | 上课中展示距下课时间与课程状态；可选全程显示，或距下课 N 分钟开始显示 |
 
-- 可自动开启勿扰，档位分「完全勿扰 / 静音模式 / 勿扰模式」，下课后自动恢复
+- 可自动开启勿扰，档位分「完全勿扰 / 静音模式 / 勿扰模式」，下课后保持勿扰（需关闭请手动操作）
 - 小米超级岛与灵动岛两种岛区样式，可分别配置左右侧展示内容；关闭后回落为普通实时动态通知
 
 ## 桌面小部件
@@ -110,87 +124,85 @@
 
 设置页内置「添加到桌面」引导：长按桌面空白处 → 小部件 → 找到「Nexio课程表」并添加。
 
-开启应用偏好里的「莫奈取色」后，小部件的容器、卡片与文字配色跟随系统壁纸变化（Android 12+）。
-
 ## 设置一览
 
 设置页按四个分区组织，条目与应用内完全一致：
 
 | 分区 | 条目 |
 |---|---|
-| 基本设置 | 开始上课日期、当前周数、本学期总周数、智能显示周末、显示非本周课程、上课时间 |
+| 基本设置 | 开始上课日期、当前周数、本学期总周数、智能显示周末、显示非本周课程、课程时间管理 |
 | 特色功能 | 课程提醒、节假日与调休、桌面小部件、排班模式 |
-| 数据管理 | 应用个性化、导入导出、备份与同步 |
-| 其他操作 | 开启新学期、更新、关于应用、捐赠支持、问题反馈 |
+| 数据管理 | 课表导入、课表导出、课表备份 |
+| 其他操作 | 开启新学期、应用偏好设置、更新设置、关于应用 |
 
-平板端为双栏布局，左栏直接列出「学期与周次 / 文件口令导入 / AI 文本导入 / 教务系统导入 / 本地备份 / WebDAV 云同步 / 捐赠支持 / 问题反馈」等目的地。
+平板端为双栏布局，左栏直接列出「学期与周次 / 文件口令导入 / AI 文本导入 / 教务系统导入 / 本地备份 / WebDAV 云同步 / 捐赠支持 / 交流与反馈」等目的地。
 
 ## 视觉与动效
 
-- HyperOS 4 风格界面，控件基于 [NexioUI](https://github.com/HaoZai000/NexioUI)
-- 液态玻璃：页面级采样 + 模糊 / 折射 / 边缘光，覆盖顶栏、底栏、按钮、下拉菜单与弹窗
+- HyperOS 4 风格界面，组件基于 MiUiX
+- 液态玻璃：页面级 backdrop 录制 + 模糊 / 折射 / 边缘光，覆盖顶栏、底栏、按钮、下拉菜单与弹窗
 - 连续曲率圆角与屏幕圆角裁切；开洞、morph、翻周各有独立时序
-- 莫奈取色：页面背景、日期高亮与课程卡片跟随系统壁纸动态配色（Android 12+，可在应用个性化中关闭，关闭后恢复课程自定义颜色）
+- 莫奈取色：页面背景、日期高亮与课程卡片跟随系统壁纸动态配色（Android 12+，可在应用偏好设置中关闭，关闭后恢复课程自定义颜色）
 - 主题图标：提供透明单色图标层，支持 Android 13+ 的主题图标启动器
-
----
-
-## 支持平台
-
-| 平台 | 状态 |
-|---|---|
-| Android 8.0+（API 26） | 主发布平台 |
-| iOS | 仓库内含宿主工程与共享 framework |
-| 桌面（Windows / macOS / Linux） | 仓库内含 Compose Desktop 宿主 |
-| 鸿蒙 | 仓库内含独立构建的宿主 |
-
-## 下载与安装
-
-到 [Releases](https://github.com/HaoZai000/NexioSchedule/releases/latest) 下载最新 APK 安装即可，无需 Google 服务。
-
-## 从源码构建
-
-```bash
-# Android 调试包
-./gradlew :androidApp:assembleDebug
-
-# Release（含 R8 压缩）
-./gradlew :androidApp:minifyReleaseWithR8
-```
-
-构建需要 JDK 25、Android SDK 37，以及 **Rust + cargo-ndk + Android NDK**（原生像素算子 `libnexio_native.so` 是运行时必需项，缺工具链会直接构建失败）。iOS 与鸿蒙的构建方式见 [AGENT.md](AGENT.md)。
 
 ## 技术栈
 
-Kotlin Multiplatform + Compose Multiplatform，四个 Gradle 模块：`androidApp` / `ui-shared` / `core` / `desktopApp`。
+版本取自 `gradle/libs.versions.toml` 与各模块 `build.gradle.kts`，升级依赖时同步更新：
 
-| 层 | 选型 |
-|---|---|
-| 语言 / 构建 | Kotlin / AGP / Gradle |
-| 跨端 UI | Compose Multiplatform（Android / 桌面 / iOS） |
-| 控件库 | [NexioUI](https://github.com/HaoZai000/NexioUI) |
-| 柔光玻璃 | [SoftGlass](https://github.com/HaoZai000/SoftGlass) |
-| 本地数据 | SQLDelight（SQLite，单库 `nexio.db`） |
-| 网络 | OkHttp（Android）/ `HttpURLConnection`（JVM）/ `NSURLSession`（iOS） |
+| 层 | 选型 | 版本 |
+|---|---|---|
+| 语言 / 构建 | Kotlin / AGP | `2.4.10` / `9.2.1` |
+| UI | Jetpack Compose（BOM）+ Material3 | `2026.05.01` / `1.5.0-alpha19` |
+| 跨端 | Compose Multiplatform | `1.12.0` |
+| 组件库 | [MiUiX](https://github.com/compose-miuix-ui/miuix)（含 Navigation3） | `0.9.4` / `0.9.3` |
+| 圆角形状 | [Kyant Shapes](https://github.com/Kyant0/kyant-shapes) | `1.2.1` |
+| 本地数据 | SQLDelight（SQLite，单库 `nexio.db`） | `2.3.2` |
+| 网络 / 序列化 | OkHttp / Gson | `4.12.0` / `2.11.0` |
+| 系统特权 | Shizuku（岛区通知） | `13.1.5` |
+| 液态玻璃 | 本地 fork 的 backdrop | — |
+| Android SDK | compile / target / min | `37` / `37` / `26` |
 
-完整版本号、模块依赖关系、构建门禁与编码约定见 **[AGENT.md](AGENT.md)**。
+## 工程结构
 
-## 参与开发
+单一仓库，六个 Gradle 模块加一个 Xcode 工程：
 
-提交前请先读 [AGENT.md](AGENT.md) 的「编码约定」与「常见坑」两节，并跑通门禁：
+```
+NexioSchedule/
+├── androidApp/     Android 宿主：Activity、桌面小组件、提醒、Shizuku
+├── iosApp/         iOS 宿主（Xcode 工程）+ CourseWidget
+├── desktopApp/     桌面宿主（Compose Desktop / JVM）
+├── ui-shared/      共享 UI：页面、组件、主题、动效、i18n（android + jvm + ios）
+├── core/           共享数据层：SQLDelight、仓库、导入导出、WebDAV
+├── miuix/          MiUiX 组件的本地扩展
+└── backdrop/       液态玻璃（fork）
+```
+
+`ui-shared` 与 `core` 的 `commonMain` 里不写平台类型，平台差异走 `expect / actual`；数据只有一份 SQLite 库（`nexio.db`），设置项、课表、课程、作息都在同一个库里。
+
+## 构建
 
 ```bash
-./gradlew checkKmpPurity checkMirroredDrawables :core:jvmTest :ui-shared:check :androidApp:assembleDebug
+export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+
+# Android
+./gradlew :androidApp:assembleDebug
+
+# 共享层快检（改 ui-shared / core 时先过这条）
+./gradlew :ui-shared:compileKotlinJvm
 ```
+
+桌面端由 `:desktopApp` 的 Compose Desktop 任务构建，iOS 端用 `iosApp/iosApp.xcodeproj` 打开运行。
 
 ## 特别致谢
 
 | 项目 | 作者 |
 |---|---|
 | [Miuix](https://github.com/compose-miuix-ui/miuix) | Yukonga |
+| [Capsule](https://github.com/Kyant0/Capsule) | Kyant0 |
 | [OkHttp](https://github.com/square/okhttp) | Square |
 | [warehouse](https://github.com/XingHeYuZhuan/shiguang_warehouse) | XingHeYuZhuan |
 | [Shizuku](https://github.com/RikkaApps/Shizuku) | RikkaApps |
+| [Backdrop](https://github.com/Kyant0/AndroidLiquidGlass) | Kyant0 |
 
 ## 开源协议
 

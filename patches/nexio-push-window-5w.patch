@@ -1,0 +1,88 @@
+diff --git a/androidApp/src/main/java/com/haooz/chedule/wearable/WatchPayload.kt b/androidApp/src/main/java/com/haooz/chedule/wearable/WatchPayload.kt
+index 44e274f5..162de177 100644
+--- a/androidApp/src/main/java/com/haooz/chedule/wearable/WatchPayload.kt
++++ b/androidApp/src/main/java/com/haooz/chedule/wearable/WatchPayload.kt
+@@ -71,14 +71,11 @@ object WatchPayload {
+      */
+     private const val VERSION = 4.1
+ 
+-    /**
+-     * 假期下发窗口在学期首尾 / 今天之外的额外余量（天）。
+-     *
+-     * 手表端只能线性扫数组取第一条命中，没法像手机端那样按「custom + 年份优先级」挑，
+-     * 所以重活只能在手机端做完（见 [HolidayEntries.forFlatPush]）；这个窗口只负责
+-     * 把历史年份的存量挡在包外。留 60 天足够覆盖跨年学期 + 前后翻看。
+-     */
+-    private const val HOLIDAY_WINDOW_PAD_DAYS = 60L
++    /** gh8：推送窗口 = 当前教学周往前 2 周（W-2）。 */
++    private const val WINDOW_LEAD_WEEKS = 2L
++
++    /** gh8：推送窗口 = 当前教学周往后 2 周（W+2）。 */
++    private const val WINDOW_TAIL_WEEKS = 2L
+ 
+     /** override 条数上限：单包体积保护（手环 interconnect 有消息大小限制） */
+     private const val MAX_OVERRIDE_DAYS = 90
+@@ -737,22 +734,58 @@ object WatchPayload {
+         return set.filter { it in windowFirst..windowLast }.toList()
+     }
+ 
+-    /** 下发窗口 = min(学期首日, 今天) .. max(学期末日, 今天)，两端各留 [HOLIDAY_WINDOW_PAD_DAYS]。
++    /**
++     * gh8：推送窗口收窄到当前教学周前后各 2 周（W-2 .. W+2，共 5 周 / 35 天）。
++     *
++     * 以推送时刻的实时教学周 [CourseRepository.getLiveTeachingWeek] 为准**固定计算一次**：
++     * 整表（[buildFullJson]）、分批（buildDayBatches）、只读测量（bucketBytesByDate）三条
++     * 路径共用本函数，窗口不会在推一批的过程中逐日漂移。
++     * - 锚点周一 = 当前教学周周一（重组规则映射不到时，退回今天所在 ISO 周的周一）；
++     * - 窗口 = 锚点周一往前 2 周的周一 .. 锚点周日往后 2 周的周日；
++     * - 再与学期区间 [学期首日, 学期末日] 取交集；交集为空（窗口整段落在学期开始前 /
++     *   结束后）退化为只保留今天一天，绝不给出负区间、NaN 周次或空课程包。
+      *
+-     * 取并集是必要的：学期可能还没开始（新生），也可能早已结束，
+-     * 但手表端仍会按今天所在的周展示课表。
++     * 注意：courses 仍整表下发、课程本身不按周裁剪（startWeek/endWeek/weekType/
++     * selectedWeeks 原样）；本窗口只裁 holidays / overrides / 分批日期条目。
+      */
+     private fun holidayWindow(
+         repository: CourseRepository,
+         scheduleId: String,
+         today: LocalDate,
+     ): Pair<LocalDate, LocalDate> {
++        // 实时教学周：缺失 / 0 / 负值按第 1 周兜底并留一行日志，不抛异常
++        val liveWeek = repository.getLiveTeachingWeek(scheduleId = scheduleId)
++        val currentWeek = if (liveWeek > 0) {
++            liveWeek
++        } else {
++            NexioLog.w("WatchPayload", "push current_week=$liveWeek invalid, fallback to week 1")
++            1
++        }
++
+         // 开学日缺失/脏值时 getClassStartTime 已回退成今天，这里再兜一层纯属防御
+         val semesterStart =
+             CourseRepository.parseFlexibleDate(repository.getClassStartTime(scheduleId)) ?: today
+         val semesterLast = semesterStart.plusWeeks(repository.getTotalWeeks(scheduleId).toLong())
+-        val first = minOf(semesterStart, today).minusDays(HOLIDAY_WINDOW_PAD_DAYS)
+-        val last = maxOf(semesterLast, today).plusDays(HOLIDAY_WINDOW_PAD_DAYS)
++
++        // 当前教学周周一：优先按重组规则映射；映射失败退回今天所在 ISO 周的周一
++        val anchorMonday = runCatching {
++            repository.dateForTeachingWeekDay(currentWeek, 1, scheduleId)
++        }.getOrNull() ?: today.minusDays((today.dayOfWeek.isoDayNumber - 1).toLong())
++
++        val rawFirst = anchorMonday.minusDays(WINDOW_LEAD_WEEKS * 7)
++        val rawLast = anchorMonday.plusDays(6).plusDays(WINDOW_TAIL_WEEKS * 7)
++
++        var first = maxOf(rawFirst, semesterStart)
++        var last = minOf(rawLast, semesterLast)
++        // 交集为空：窗口整段落在学期开始前 / 结束后，退化为只保留今天一天
++        if (first > last) {
++            NexioLog.w(
++                "WatchPayload",
++                "push window $rawFirst..$rawLast misses semester $semesterStart..$semesterLast, degrade to today"
++            )
++            first = today
++            last = today
++        }
+         return first to last
+     }
+ 

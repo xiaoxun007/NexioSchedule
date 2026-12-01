@@ -1,0 +1,322 @@
+# 同步上游并构建 Release APK
+#
+# 功能：
+# 1. 手动触发时检查上游 HaoZai000/NexioSchedule 是否有新提交（已停用定时 cron 自动同步）
+# 2. 有更新时：将 fork 的 master 同步到上游最新，并重新应用本 fork 功能补丁
+# 3. 构建 R8 优化后的 release APK（调试密钥签名，可直接安装）
+# 4. 上传构建产物 + 发布 GitHub Release
+#
+# 触发方式：仅 GitHub Actions 页面手动 Run workflow（workflow_dispatch）；不再有定时自动同步/构建/发版。
+
+name: 同步上游并构建 Release APK
+
+"on":
+  workflow_dispatch:
+    # 默认只构建并上传 artifact，不创建 Release；确需发版时在页面勾选 publish_release
+    inputs:
+      publish_release:
+        description: 构建完成后是否创建 GitHub Release（默认否，仅产出 artifact）
+        type: boolean
+        default: false
+      force_gh_n:
+        description: 强制覆盖 gh 版本序号（填正整数生效；留空则按已发布 tag 计数自动递增）
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库（含完整历史）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 配置 git 并拉取上游
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/HaoZai000/NexioSchedule.git
+          git fetch upstream master
+
+      - name: 判断上游是否有新提交
+        id: check
+        run: |
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "✅ 当前已是最新上游"
+          else
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_sha=$(git rev-parse --short upstream/master)" >> "$GITHUB_OUTPUT"
+            echo "🔄 检测到上游新提交 $(git rev-parse --short upstream/master)"
+          fi
+
+      - name: 同步 fork 代码到上游最新
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          # 先保存 fork 特有文件（补丁/签名/本 workflow/README），reset 对齐上游后再恢复
+          mkdir -p /tmp/keep
+          cp -r patches signing /tmp/keep/ 2>/dev/null || true
+          cp .github/workflows/sync-upstream-build-release.yml /tmp/keep/ 2>/dev/null || true
+          cp README.md /tmp/keep/ 2>/dev/null || true
+          # fork master 完全对齐上游（force reset），避免 merge 冲突（上游会增删 badges 等自动文件）
+          git reset --hard upstream/master
+          # 恢复 fork 特有文件并提交
+          mkdir -p patches signing .github/workflows
+          cp -r /tmp/keep/patches/* patches/ 2>/dev/null || true
+          cp -r /tmp/keep/signing/* signing/ 2>/dev/null || true
+          cp /tmp/keep/sync-upstream-build-release.yml .github/workflows/ 2>/dev/null || true
+          cp /tmp/keep/README.md ./README.md 2>/dev/null || true
+          # GITHUB_TOKEN 无权在提交中新增/更新其他 workflow 文件（remote rejected）：
+          # 删除上游带入的 ci.yml 等非本 fork 工作流；自有同步工作流 blob 与远程一致、diff 为空，保留不触发拒绝
+          find .github/workflows -type f ! -name 'sync-upstream-build-release.yml' -delete
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "sync: 对齐上游 $(git rev-parse --short upstream/master) 并保留补丁/签名" --no-verify || true
+          # fork master = 上游最新 + 特有文件，历史由本 workflow 全权管理，force push 覆盖旧提交
+          git push --force origin master
+
+      - name: 从上游最新代码构建（应用功能补丁）
+        if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -e
+          git checkout -B build-snapshot upstream/master
+          mkdir -p signing
+          git show master:signing/debug.keystore.b64 > signing/debug.keystore.b64
+          WS=androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
+          WP=androidApp/src/main/java/com/haooz/chedule/wearable/WatchPayload.kt
+          UI=ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/BackupAndMigrationScreen.kt
+          DND=androidApp/src/main/java/com/haooz/chedule/reminder/ClassDndHelper.kt
+          # P1: class-dnd（下课保持勿扰，不自动恢复）
+          git show master:patches/class-dnd-auto-end.patch > /tmp/p1.patch
+          git apply --3way /tmp/p1.patch || git apply /tmp/p1.patch
+          grep -q "不自动恢复" "$DND" || { echo "❌ P1 class-dnd 标记缺失"; exit 1; }
+          # P3+P9: 反馈四态 Toast + 互联权限引导 + 诊断面板/节点选择/预检分级（不含任何拉起入口）
+          git show master:patches/wearable-push-feedback.patch > /tmp/p3.patch
+          git apply --3way /tmp/p3.patch || git apply /tmp/p3.patch
+          grep -q "wearableDiag" "$UI" || { echo "❌ P3 诊断面板标记缺失"; exit 1; }
+          grep -q "PushDiagnostics" "$WS" || { echo "❌ P9 diagnostics 快照标记缺失"; exit 1; }
+          grep -q "getDiagnostics" "$WS" || { echo "❌ P9 getDiagnostics 标记缺失"; exit 1; }
+          grep -q "manualOutcome" "$WS" || { echo "❌ P9 manualOutcome 标记缺失"; exit 1; }
+          # P6: remove-telemetry（StatsReporter no-op，保留 ensureDeviceId）
+          git show master:patches/remove-telemetry.patch > /tmp/p6.patch
+          git apply --3way /tmp/p6.patch || git apply /tmp/p6.patch
+          grep -q "no-op: 不上报" core/src/commonMain/kotlin/com/haooz/chedule/data/platform/StatsReporter.kt || { echo "❌ P6 telemetry 标记缺失"; exit 1; }
+          # P8: remove-update-popup（禁用启动自动更新弹窗；设置页手动检查保留，更新检测/下载指向本 fork 仓库）
+          git show master:patches/remove-update-popup.patch > /tmp/p8.patch
+          git apply --3way /tmp/p8.patch || git apply /tmp/p8.patch
+          grep -q "fork 定制：禁用启动自动更新弹窗" ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/main/CourseScheduleAppMainContent.kt || { echo "❌ P8 update-popup 标记缺失"; exit 1; }
+          grep -q "xiaoxun007/NexioSchedule" androidApp/src/main/java/com/haooz/chedule/ui/utils/UpdateChecker.kt || { echo "❌ P8 update 端点指向 fork 标记缺失"; exit 1; }
+          # P10: softglass liquidClear 兼容（方案 B）：移除上游尚未发布的 liquidClear() 调用与 import，保留位移折射。
+          git show master:patches/nexio-softglass-liquidclear-compat.patch > /tmp/p10.patch
+          git apply --3way /tmp/p10.patch || git apply /tmp/p10.patch
+          GLASS_SURFACE=ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/activities/main/ScheduleGlassSurface.kt
+          MATERIAL_SETTINGS=ui-shared/src/commonMain/kotlin/com/haooz/chedule/ui/utils/AppMaterialSettings.kt
+          if grep -n "liquidClear" "$GLASS_SURFACE" "$MATERIAL_SETTINGS"; then
+            echo "❌ P10 liquidClear 残留（应为 0）"; exit 1
+          fi
+          # 退役：nexio-p5-launch-restore（旧 P12 路由级误触发）、nexio-push-preflight-launch（旧 P14 发送前拉起）、
+          #       nexio-push-retry / nexio-msg-listener-reliability / nexio-push-diag-node-select 已折叠进下方可靠性补丁。
+          # B: P5 门控拉起（进导出页且停导出 tab、栈顶 + RESUMED 上升沿，30s 节流，失败不阻断）
+          #    + P13 发送失败退避重试（1s/2s 最多 2 次，ACK 超时不重试）+ P15 消息监听可靠性。
+          git show master:patches/nexio-wearable-reliability.patch > /tmp/pb.patch
+          git apply --3way /tmp/pb.patch || git apply /tmp/pb.patch
+          grep -q "lastLaunchState" "$WS" || { echo "❌ P5 拉起状态标记缺失"; exit 1; }
+          grep -q "RETRY_DELAY_MS" "$WS" || { echo "❌ P13 退避重试标记缺失"; exit 1; }
+          grep -q "listenerBound" "$WS" || { echo "❌ P15 监听绑定标记缺失"; exit 1; }
+          # 硬校验：旧 P14 发送前拉起 / 旧 P12 nodeId 首参改造不得残留
+          if grep -q "LAUNCH_READY_WAIT_SEC\|preflightLaunch\|launchWearAppForNode" "$WS"; then
+            echo "❌ 旧 P14/P12 残留（应为 0）"; exit 1
+          fi
+          # gh6 P0: 只读体积测量（整包字节 / 日期条目 / 最大单日期；纯观测，不接发送逻辑）
+          git show master:patches/nexio-push-batching-measure.patch > /tmp/pg6m.patch
+          git apply --3way /tmp/pg6m.patch || git apply /tmp/pg6m.patch
+          grep -q "measureFullBytes" "$WP" || { echo "❌ gh6 整包测量标记缺失"; exit 1; }
+          grep -q "bucketBytesByDate" "$WP" || { echo "❌ gh6 日期分桶标记缺失"; exit 1; }
+          # gh6 P1: 大课表按日期分批推送（days 模式；首批 replace 带 settings/times/holidays，
+          #         后续 upsert 每批重复携带完整 holidays；分批消息不含 courses）
+          git show master:patches/nexio-push-batching.patch > /tmp/pg6b.patch
+          git apply --3way /tmp/pg6b.patch || git apply /tmp/pg6b.patch
+          grep -q "BATCH_TARGET_BYTES" "$WP" || { echo "❌ gh6 分批目标字节常量缺失"; exit 1; }
+          grep -q "BATCH_MAX_BYTES_HARD" "$WP" || { echo "❌ gh6 单批硬上限常量缺失"; exit 1; }
+          grep -q "DATE_MAX_ENTRIES" "$WP" || { echo "❌ gh6 日期条数上限常量缺失"; exit 1; }
+          grep -q "buildDayBatches" "$WP" || { echo "❌ gh6 分批组装入口缺失"; exit 1; }
+          grep -q "batchIndex" "$WS" || { echo "❌ gh6 批次推进索引缺失"; exit 1; }
+          grep -q "last_batch_dates_" "$WS" || { echo "❌ gh6 上次日期集持久化键缺失"; exit 1; }
+          # gh7: 分批推送掉线即停 + 断点续传（提示条等待用户确认，回退一批续推；批号文案修复）
+          git show master:patches/nexio-push-resume.patch > /tmp/pg7.patch
+          git apply --3way /tmp/pg7.patch || git apply /tmp/pg7.patch
+          grep -q "offlinePromptVisible" "$WS" || { echo "❌ gh7 掉线待确认标记缺失"; exit 1; }
+          grep -q "enterOfflinePending" "$WS" || { echo "❌ gh7 掉线中止入口缺失"; exit 1; }
+          grep -q "retryResumeAfterOffline" "$WS" || { echo "❌ gh7 续传入口缺失"; exit 1; }
+          grep -q "resume_confirmed_up_to" "$WS" || { echo "❌ gh7 断点持久化键缺失"; exit 1; }
+          grep -q "completedDatesMatch" "$WS" || { echo "❌ gh7 断点日期对账缺失"; exit 1; }
+          grep -q "failedIndex" "$WS" || { echo "❌ gh7 失败批号快照缺失"; exit 1; }
+          grep -q "onResumeWearablePush" "$UI" || { echo "❌ gh7 提示条续传入参缺失"; exit 1; }
+          # gh8: 推送窗口收窄到 5 周（W-2 .. W+2）；排在 batching/resume 之后（只改 holidayWindow，上下文不冲突）
+          git show master:patches/nexio-push-window-5w.patch > /tmp/pg8.patch
+          git apply --3way /tmp/pg8.patch || git apply /tmp/pg8.patch
+          grep -q "WINDOW_LEAD_WEEKS" "$WP" || { echo "❌ gh8 窗口前置周常量缺失"; exit 1; }
+          grep -q "WINDOW_TAIL_WEEKS" "$WP" || { echo "❌ gh8 窗口后置周常量缺失"; exit 1; }
+          grep -q "degrade to today" "$WP" || { echo "❌ gh8 空交集退化标记缺失"; exit 1; }
+          if grep -q "HOLIDAY_WINDOW_PAD_DAYS" "$WP"; then
+            echo "❌ gh8 整学期窗口余量常量残留（应为 0）"; exit 1
+          fi
+          # 残留校验：旧 preflight 拉起 / LAUNCH_READY_WAIT_SEC 必须为 0（liquidClear 由上方 P10 块校验）
+          if grep -q "preflight\|LAUNCH_READY_WAIT_SEC" "$WS"; then
+            echo "❌ 旧 P14 preflight/等待常量残留（应为 0）"; exit 1
+          fi
+          echo "✅ 全部补丁应用并验证通过"
+          git status --short
+
+      - name: 设置 JDK 25（KMP 要求）
+        if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: 安装 Android SDK 组件（platform 37）
+        if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
+
+      - name: 构建 Release APK（R8 优化，fork 版本号）
+        id: build
+        if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x gradlew
+          BUILD_GRADLE=androidApp/build.gradle.kts
+          VNAME=$(grep -oP 'versionName = "\K[^"]+' "$BUILD_GRADLE")
+          MAINVER=$(echo "$VNAME" | sed 's/-.*//')
+          VC=$(grep -oP 'versionCode = \K[0-9]+' "$BUILD_GRADLE")
+          # gh 序号只数「已发布 tag」（refs/tags/v<主版本>-gh*），纯 artifact 构建不占号；
+          # 排除 annotated tag 的 peeled 行（^{}）。tag 与 Release 不一致时以 tag 为准。
+          GH_COUNT=$(git ls-remote --tags origin "refs/tags/v${MAINVER}-gh*" 2>/dev/null | grep -v '\^{}' | wc -l | tr -d ' ')
+          FORCE_GH_N="${{ github.event.inputs.force_gh_n }}"
+          if [ -n "$FORCE_GH_N" ] && [ "$FORCE_GH_N" -gt 0 ] 2>/dev/null; then
+            GH_N="$FORCE_GH_N"
+            echo "当前 gh 计数=${GH_COUNT}（tag），手动覆盖本次 gh=${GH_N}"
+          else
+            GH_N=$((GH_COUNT + 1))
+            echo "当前 gh 计数=${GH_COUNT}（tag），本次 gh=${GH_N}"
+          fi
+          FORK_CODE=$((VC * 100 + GH_N))
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"${MAINVER}-gh${GH_N}\"/" "$BUILD_GRADLE"
+          sed -i "s/versionCode = [0-9]*/versionCode = ${FORK_CODE}/" "$BUILD_GRADLE"
+          echo "VNAME=$VNAME" >> "$GITHUB_OUTPUT"
+          echo "MAINVER=$MAINVER" >> "$GITHUB_OUTPUT"
+          echo "GH_N=$GH_N" >> "$GITHUB_OUTPUT"
+          echo "VC=$VC" >> "$GITHUB_OUTPUT"
+          echo "FORK_CODE=$FORK_CODE" >> "$GITHUB_OUTPUT"
+          echo "构建 fork 版本: ${MAINVER}-gh${GH_N} (versionCode=${FORK_CODE})"
+          # KMP: androidApp 模块无 release signingConfig，产出 unsigned APK；下方 apksigner 统一签名
+          ./gradlew :androidApp:assembleRelease --no-daemon
+
+      - name: 签名 APK（测试调试密钥）
+        if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          # 从 base64 还原测试签名密钥（标准 Android debug keystore，密码 android，仅用于测试签名）
+          base64 -d signing/debug.keystore.b64 > signing/debug.keystore
+          chmod 600 signing/debug.keystore
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT="$SDK_ROOT/build-tools/37.0.0"
+          OUT_DIR=androidApp/build/outputs
+          mkdir -p "$OUT_DIR/final"
+          SRC_APK=""
+          for p in \
+            "$OUT_DIR/apk/release/app-release-unsigned.apk" \
+            "$OUT_DIR/apk/release/app-release.apk"; do
+            [ -f "$p" ] && SRC_APK="$p" && break
+          done
+          [ -z "$SRC_APK" ] && SRC_APK=$(ls "$OUT_DIR/apk/release/"*.apk 2>/dev/null | head -1)
+          [ -z "$SRC_APK" ] && { echo "❌ 未找到 APK 构建产物"; exit 1; }
+          echo "签名源 APK: $SRC_APK"
+          APK_NAME="Nexio.v${{ steps.build.outputs.MAINVER }}-gh${{ steps.build.outputs.GH_N }}.apk"
+          "$BT/zipalign" -f 4 "$SRC_APK" "$OUT_DIR/final/aligned.apk"
+          "$BT/apksigner" sign --ks signing/debug.keystore --ks-pass pass:android \
+            --out "$OUT_DIR/final/${APK_NAME}" "$OUT_DIR/final/aligned.apk"
+          "$BT/apksigner" verify "$OUT_DIR/final/${APK_NAME}"
+          ls -lh "$OUT_DIR/final/"
+
+      - name: 上传 APK 构建产物
+        if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexioSchedule-release-apk
+          # 仅上传最终签名 APK（排除 aligned.apk 中间产物）
+          path: androidApp/build/outputs/final/Nexio.v*.apk
+
+      - name: 发布 GitHub Release（仅勾选 publish_release 时执行；默认 dispatch 只产出 artifact）
+        if: github.event.inputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # tag 跟随上游主版本 + 构建计数：v{上游主版本}-gh{n}，每次上游升版后 gh 从 1 重新计数（与 APK 内 versionName/versionCode 一致）
+          TAG="v${{ steps.build.outputs.MAINVER }}-gh${{ steps.build.outputs.GH_N }}"
+          UPSTREAM_SHORT=$(git rev-parse --short upstream/master 2>/dev/null || echo "manual")
+          UPSTREAM_FULL=$(git rev-parse upstream/master 2>/dev/null || echo "manual")
+          UPSTREAM_VER="${{ steps.build.outputs.VNAME }}"
+          FORK_VER="${{ steps.build.outputs.MAINVER }}-gh${{ steps.build.outputs.GH_N }}"
+          FORK_CODE="${{ steps.build.outputs.FORK_CODE }}"
+          # 上游最近变更（取最近 10 个非 merge 提交标题，用于 Release notes）
+          UPSTREAM_LOG=$(git log upstream/master --oneline --no-merges -10 2>/dev/null | sed 's/^/- /')
+          if [ -z "$UPSTREAM_LOG" ]; then UPSTREAM_LOG="- （无法获取上游变更记录）"; fi
+          # 生成详细 Release notes（markdown；HaoZai000/NexioSchedule@sha 会被 GitHub 自动渲染为可点击引用）
+          # 用 python + textwrap.dedent 去除公共缩进，避免 notes 被 markdown 渲染成代码块导致 @ 引用不生效
+          export TAG UPSTREAM_SHORT UPSTREAM_VER FORK_VER FORK_CODE UPSTREAM_LOG
+          python3 - <<'PYEOF' > /tmp/release_notes.md
+          import os, textwrap
+          notes = textwrap.dedent("""\
+              ### 📦 构建信息
+              - **上游基准**：HaoZai000/NexioSchedule@{0}（上游 versionName `{1}`）
+              - **fork 版本**：`{2}`（versionName `{3}` / versionCode `{4}`）
+              - **签名**：Android 调试密钥（可直接侧载安装）
+
+              ### 🔄 上游最近变更（本次同步包含的内容）
+              {5}
+
+              ### 🧩 本 fork 相对上游的定制
+              1. **勿扰：下课保持勿扰，不自动恢复**
+                 - 下课后不再自动还原课前静音/勿扰状态；需关闭请点通知栏 / 超级岛按钮手动操作
+                 - 不再注册下课闹钟（真实课与测试课仅保留上课闹钟）；设置页说明文案已与行为一致
+                 - 改动：`ClassDndHelper.kt`、`ReminderStr.kt`
+              2. **手环推送诊断 + 节点选择 + 反馈**
+                 - 诊断快照：全量在线节点、选中节点与匹配方式、缓存→刷新对比、对端应用预检结果、发送状态/错误原因/载荷字节/ACK 状态，面板只读展示
+                 - 盲选修复：发送前强制刷新在线节点（缓存仅兜底），多绑定时按设备名启发式匹配目标手环；预检未识别到对端应用即阻断并分级报错
+                 - 导出页反馈 + 互联权限引导；未授予权限时跳转系统设置 / 小米运动健康
+                 - 改动：`WearableScheduleSync.kt`、`BackupAndMigrationScreen.kt`、路由层
+              3. **移除统计上报**
+                 - 安装/活跃上报在 `StatsReporter` 置为 no-op，不再向统计服务发请求（保留设备 ID 生成）
+              4. **去掉启动自动更新弹窗**
+                 - 启动时不再自动弹更新提示；设置页手动检查入口保留，更新跳转指向本 fork Releases
+              5. **推送链路可靠性**
+                 - P5 门控拉起：仅当本页是栈顶目的地、Activity 前台 RESUMED 且停在导出 tab 的上升沿才拉起手环端 App，拉起首参为 nodeId（真机验证），30s 节流，失败不阻断任何流程；拉起状态与「对端应用」三态（已安装/未安装/未查询）面板只读展示
+                 - 发送失败按 1s/2s 退避重试最多 2 次（ACK 超时不重试）
+                 - 消息监听绑定态观测、发送前补绑、入站 `data` 嵌套解包与解析异常面板可见
+              6. **玻璃性能**
+                 - 上游已重写壁纸模糊金字塔 + shader 管线；旧的本地页级采样补丁已废弃，卡顿情况需真机验证
+
+              ### ⚠️ 安装注意
+              - 本 fork APK 签名与上游原版不同：若设备当前安装的是**上游原版**，需先卸载再安装本版本（注意备份数据）
+              - 同一 fork 系列（`-gh`）可**直接覆盖升级**（versionCode 单调递增）
+              - 应用内若提示"有新版本"，请到本 fork Releases 下载对应 `-gh` 版本，勿点上游原版（会恢复「下课自动关闭」行为）
+          """).format(
+              os.environ["UPSTREAM_SHORT"], os.environ["UPSTREAM_VER"],
+              os.environ["TAG"], os.environ["FORK_VER"], os.environ["FORK_CODE"],
+              os.environ["UPSTREAM_LOG"])
+          print(notes)
+          PYEOF
+          gh release create "$TAG" androidApp/build/outputs/final/Nexio.v*.apk \
+            --repo xiaoxun007/NexioSchedule \
+            --title "$TAG" \
+            --notes-file /tmp/release_notes.md || echo "Release 已存在或创建失败（忽略）"
+
