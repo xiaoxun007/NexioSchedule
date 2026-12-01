@@ -22,6 +22,10 @@ name: 同步上游并构建 Release APK
         description: 强制覆盖 gh 版本序号（填正整数生效；留空则按已发布 tag 计数自动递增）
         type: string
         default: ""
+      upstream_ref:
+        description: 钉基线 ref（commit sha / 分支 / tag）。留空=跟随 upstream/master 自动同步；填 sha 时跳过上游 reset，直接以该 ref 为构建快照（用于既有补丁尚未对齐新上游时发版）
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -44,20 +48,28 @@ jobs:
           git remote add upstream https://github.com/HaoZai000/NexioSchedule.git
           git fetch upstream master
 
-      - name: 判断上游是否有新提交
+      - name: 判断上游是否有新提交（钉基线时跳过）
         id: check
         run: |
-          if git merge-base --is-ancestor upstream/master HEAD; then
+          PIN="${{ github.event.inputs.upstream_ref }}"
+          if [ -n "$PIN" ]; then
+            # 显式钉基线：不拉取/不 reset 到上游最新，构建快照固定为该 ref
             echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "snapshot_ref=$PIN" >> "$GITHUB_OUTPUT"
+            echo "📌 钉基线构建快照: $PIN（跳过上游同步）"
+          elif git merge-base --is-ancestor upstream/master HEAD; then
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "snapshot_ref=upstream/master" >> "$GITHUB_OUTPUT"
             echo "✅ 当前已是最新上游"
           else
             echo "has_update=true" >> "$GITHUB_OUTPUT"
+            echo "snapshot_ref=upstream/master" >> "$GITHUB_OUTPUT"
             echo "upstream_sha=$(git rev-parse --short upstream/master)" >> "$GITHUB_OUTPUT"
             echo "🔄 检测到上游新提交 $(git rev-parse --short upstream/master)"
           fi
 
       - name: 同步 fork 代码到上游最新
-        if: steps.check.outputs.has_update == 'true'
+        if: steps.check.outputs.has_update == 'true' && github.event.inputs.upstream_ref == ''
         run: |
           # 先保存 fork 特有文件（补丁/签名/本 workflow/README），reset 对齐上游后再恢复
           mkdir -p /tmp/keep
@@ -85,7 +97,7 @@ jobs:
         if: steps.check.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
         run: |
           set -e
-          git checkout -B build-snapshot upstream/master
+          git checkout -B build-snapshot "${{ steps.check.outputs.snapshot_ref }}"
           mkdir -p signing
           git show master:signing/debug.keystore.b64 > signing/debug.keystore.b64
           WS=androidApp/src/main/java/com/haooz/chedule/wearable/WearableScheduleSync.kt
@@ -262,13 +274,14 @@ jobs:
         run: |
           # tag 跟随上游主版本 + 构建计数：v{上游主版本}-gh{n}，每次上游升版后 gh 从 1 重新计数（与 APK 内 versionName/versionCode 一致）
           TAG="v${{ steps.build.outputs.MAINVER }}-gh${{ steps.build.outputs.GH_N }}"
-          UPSTREAM_SHORT=$(git rev-parse --short upstream/master 2>/dev/null || echo "manual")
-          UPSTREAM_FULL=$(git rev-parse upstream/master 2>/dev/null || echo "manual")
+          BASE_REF="${{ steps.check.outputs.snapshot_ref }}"
+          UPSTREAM_SHORT=$(git rev-parse --short "$BASE_REF" 2>/dev/null || echo "manual")
+          UPSTREAM_FULL=$(git rev-parse "$BASE_REF" 2>/dev/null || echo "manual")
           UPSTREAM_VER="${{ steps.build.outputs.VNAME }}"
           FORK_VER="${{ steps.build.outputs.MAINVER }}-gh${{ steps.build.outputs.GH_N }}"
           FORK_CODE="${{ steps.build.outputs.FORK_CODE }}"
           # 上游最近变更（取最近 10 个非 merge 提交标题，用于 Release notes）
-          UPSTREAM_LOG=$(git log upstream/master --oneline --no-merges -10 2>/dev/null | sed 's/^/- /')
+          UPSTREAM_LOG=$(git log "$BASE_REF" --oneline --no-merges -10 2>/dev/null | sed 's/^/- /')
           if [ -z "$UPSTREAM_LOG" ]; then UPSTREAM_LOG="- （无法获取上游变更记录）"; fi
           # 生成详细 Release notes（markdown；HaoZai000/NexioSchedule@sha 会被 GitHub 自动渲染为可点击引用）
           # 用 python + textwrap.dedent 去除公共缩进，避免 notes 被 markdown 渲染成代码块导致 @ 引用不生效
