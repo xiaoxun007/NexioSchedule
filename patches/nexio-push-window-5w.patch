@@ -67,7 +67,7 @@ index 44e274f5..162de177 100644
 +        // 当前教学周周一：优先按重组规则映射；映射失败退回今天所在 ISO 周的周一
 +        val anchorMonday = runCatching {
 +            repository.dateForTeachingWeekDay(currentWeek, 1, scheduleId)
-+        }.getOrNull() ?: today.minusDays((today.dayOfWeek.isoDayNumber - 1).toLong())
++        }.getOrNull() ?: today.minusDays(today.dayOfWeek.ordinal.toLong())
 +
 +        val rawFirst = anchorMonday.minusDays(WINDOW_LEAD_WEEKS * 7)
 +        val rawLast = anchorMonday.plusDays(6).plusDays(WINDOW_TAIL_WEEKS * 7)
